@@ -1,0 +1,30 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU-only PyTorch and dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements-dev.txt
+      - name: Tests (synthetic data)
+        run: pytest -q
+      - name: End-to-end pipeline (synthetic data)
+        run: |
+          python scripts/make_synthetic.py --rows 120000 --out data/synthetic.txt
+          for M in lr deepfm; do
+            python -m adfunnel.train --data data/synthetic.txt --model $M --epochs 1 --min-count 3 --batch-size 1024
+          done
+          python -m adfunnel.calibrate --run runs/lr runs/deepfm
+          python -m adfunnel.serve_bench --run runs/deepfm --iters 20 --warmup 5
+          python -m adfunnel.pacing --preds runs/deepfm/test_preds.npz
+          python -m adfunnel.pacing --compare runs/lr runs/deepfm --out runs
+          python -m adfunnel.importance --run runs/deepfm --max-rows 5000 --repeats 1
+          python -m adfunnel.scaling --data data/synthetic.txt --sizes 10000 20000 40000 --val-rows 20000 --test-rows 20000 --min-count 3 --epochs 1 --batch-size 1024
+          python scripts/report.py runs
+          python scripts/build_site.py runs docs
