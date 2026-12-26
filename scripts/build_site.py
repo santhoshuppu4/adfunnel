@@ -200,7 +200,12 @@ def main(root="runs", out="docs"):
     cards = [card(f"{runs[best]['test']['auc']:.4f}", f"test AUC, {LABEL.get(best, best)}")]
     if comp:
         top = max((r for r in comp["results"] if not r["model"].startswith("no model")), key=lambda r: r["clicks"])
-        cards.append(card(f"+{top['clicks_vs_weakest_model_pct']:.1f}%", f"clicks for the same budget, {LABEL.get(top['model'], top['model'])} vs weakest model"))
+        nomodel = next((r for r in comp["results"] if r["model"].startswith("no model")), None)
+        if nomodel:
+            cards.append(card(f"+{(top['clicks'] / nomodel['clicks'] - 1) * 100:.0f}%",
+                              f"clicks for the same budget, bidding on {LABEL.get(top['model'], top['model'])} pCTR vs average CTR"))
+        else:
+            cards.append(card(f"+{top['clicks_vs_weakest_model_pct']:.1f}%", f"clicks for the same budget, {LABEL.get(top['model'], top['model'])} vs weakest model"))
     if srv and "1000" in srv["batches"]:
         b = srv["batches"]["1000"]
         k = "onnxruntime_int8" if "onnxruntime_int8" in b else "onnxruntime"
@@ -231,10 +236,19 @@ def main(root="runs", out="docs"):
                      [charts["models"]], table(["model", "AUC", "log loss", "normalized entropy", "pred/actual CTR", "params", "train time"], model_rows)))
     if comp:
         rows = [[LABEL.get(r["model"], r["model"]), f"{r['clicks']:,}", f"{r['cpc']:.4f}", f"{r['clicks_vs_weakest_model_pct']:+.1f}%"] for r in comp["results"]]
+        worth = ""
+        if nomodel:
+            gap = top["clicks_vs_weakest_model_pct"]
+            worth = (f" Bidding on {LABEL.get(top['model'], top['model'])}'s pCTR bought {(top['clicks'] / nomodel['clicks'] - 1) * 100:.0f}% more "
+                     f"clicks than bidding on the average CTR. ")
+            worth += (f"Between models the gap is small ({gap:+.1f}%) because their AUCs are close: having a model matters far more than which one."
+                      if gap < 5 else f"The best model also bought {gap:.1f}% more clicks than the weakest one.")
         sections.append(("2 · What a better model is worth",
                          "Same traffic, same simulated market prices, same budget, same pacing algorithm. The only change is "
-                         "which model's pCTR sets the bids. Clicks come from the real labels.",
+                         "which model's pCTR sets the bids. Clicks come from the real labels." + worth,
                          [charts["clicks"]], table(["model", "clicks", "cost per click", "vs weakest model"], rows)))
+    all_cal = {n: load(root / n / "calibration.json") for n in MODEL_ORDER if n in runs}
+    all_cal = {n: c for n, c in all_cal.items() if c}
     if cal:
         b, a = cal["before"], cal["after"]
         if a["ece"] < b["ece"]:
@@ -243,11 +257,24 @@ def main(root="runs", out="docs"):
         else:
             verdict = (f"This model was already well calibrated: isotonic regression didn't help (error {b['ece']:.4f} → "
                        f"{a['ece']:.4f}), so serving keeps the raw predictions.")
+        if len(all_cal) > 1:
+            worst = max(all_cal, key=lambda n: all_cal[n]["before"]["ece"])
+            wb, wa = all_cal[worst]["before"], all_cal[worst]["after"]
+            if wa["ece"] < wb["ece"]:
+                verdict += (f" The biggest fix was {LABEL.get(worst, worst)}: it predicted {wb['calibration_ratio']:.3f}× the real click rate, "
+                            f"and calibration cut its error {(1 - wa['ece'] / wb['ece']) * 100:.0f}% ({wb['ece']:.4f} → {wa['ece']:.4f}).")
+            cal_table = table(["model", "ECE before → after", "pred/actual CTR", "log loss", "AUC"],
+                              [[LABEL.get(n, n), f"{c['before']['ece']:.4f} → {c['after']['ece']:.4f}",
+                                f"{c['before']['calibration_ratio']:.3f} → {c['after']['calibration_ratio']:.3f}",
+                                f"{c['before']['logloss']:.5f} → {c['after']['logloss']:.5f}",
+                                f"{c['before']['auc']:.4f} → {c['after']['auc']:.4f}"] for n, c in all_cal.items()])
+        else:
+            cal_table = table(["", "ECE", "pred/actual CTR", "log loss", "AUC"],
+                              [["before", f"{b['ece']:.4f}", f"{b['calibration_ratio']:.3f}", f"{b['logloss']:.5f}", f"{b['auc']:.4f}"],
+                               ["after", f"{a['ece']:.4f}", f"{a['calibration_ratio']:.3f}", f"{a['logloss']:.5f}", f"{a['auc']:.4f}"]])
         sections.append(("3 · Calibrate: price it right",
-                         "Bids are priced as value × pCTR, so a pCTR that's off by 20% misprices every auction. " + verdict,
-                         [charts["calibration"]], table(["", "ECE", "pred/actual CTR", "log loss", "AUC"],
-                                                        [["before", f"{b['ece']:.4f}", f"{b['calibration_ratio']:.3f}", f"{b['logloss']:.5f}", f"{b['auc']:.4f}"],
-                                                         ["after", f"{a['ece']:.4f}", f"{a['calibration_ratio']:.3f}", f"{a['logloss']:.5f}", f"{a['auc']:.4f}"]])))
+                         f"Bids are priced as value × pCTR, so a pCTR that's off by 20% misprices every auction. Chart: {LABEL.get(best, best)}. " + verdict,
+                         [charts["calibration"]], cal_table))
     if srv:
         rows = []
         for bsz, v in srv["batches"].items():
@@ -315,7 +342,7 @@ table{{border-collapse:collapse;width:100%;font-size:14px}}th,td{{text-align:lef
 </style></head><body><main>
 <h1>adfunnel</h1>
 <p class="sub">An ads delivery pipeline on real Criteo click logs: predict the click, price it right, serve it fast, pace the budget.</p>
-<div class="flow"><span>Rank (LR · FM · DeepFM · DCN-v2)</span><span>Calibrate</span><span>Serve (ONNX · INT8)</span><span>Pace (bid scaling)</span><span>Scale (power law)</span></div>
+<div class="flow"><span>Rank (LR · FM · DeepFM · DCN-v2)</span><span>Calibrate</span><span>Serve (ONNX · INT8)</span><span>Pace (bid scaling)</span><span>Scale (more data)</span></div>
 <div class="cards">{''.join(cards)}</div>
 {body}
 <p class="note">Data: Criteo Display Advertising Challenge (research use). Market prices in the pacing simulator are simulated because the logs contain no auction data; clicks are the real labels.
